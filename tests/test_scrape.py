@@ -208,23 +208,31 @@ def test_browser_page_launches_lambda_chromium_when_lambda_env_set(monkeypatch):
     class FakePlaywright:
         chromium = FakeChromium()
 
+    events = []
+
     @contextmanager
     def fake_sync_playwright():
+        events.append("sync_playwright")
         yield FakePlaywright()
+
+    def fake_ensure_chromium():
+        events.append("ensure_chromium")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/al2023/lib:/tmp")
+        return Path("/tmp/chromium")
 
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "burevestnik-prd")
     monkeypatch.setattr(scrape, "sync_playwright", fake_sync_playwright)
-    monkeypatch.setattr(scrape, "ensure_chromium", lambda: Path("/tmp/chromium"))
+    monkeypatch.setattr(scrape, "ensure_chromium", fake_ensure_chromium)
 
     with scrape._browser_page() as page:
         assert page == "fake-page"
 
-    assert launch_calls == [
-        {
-            "executable_path": str(Path("/tmp/chromium")),
-            "args": list(scrape._LAMBDA_CHROMIUM_ARGS),
-        }
-    ]
+    # ensure_chromium must run before sync_playwright spawns the Node driver.
+    assert events == ["ensure_chromium", "sync_playwright"]
+    assert len(launch_calls) == 1
+    assert launch_calls[0]["executable_path"] == str(Path("/tmp/chromium"))
+    assert launch_calls[0]["args"] == list(scrape._LAMBDA_CHROMIUM_ARGS)
+    assert launch_calls[0]["env"]["LD_LIBRARY_PATH"] == "/tmp/al2023/lib:/tmp"
 
 
 def test_browser_page_launches_default_chromium_outside_lambda(monkeypatch):

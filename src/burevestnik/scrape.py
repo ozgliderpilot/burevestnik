@@ -164,12 +164,18 @@ def _browser_page():
     Shared by fetch() and fetch_meteogram() so the cookie seeding and the
     consent-overlay MutationObserver init script live in one place.
     """
+    # Must unpack and set LD_LIBRARY_PATH / FONTCONFIG_PATH *before* starting
+    # sync_playwright(), because the Playwright Node driver inherits os.environ
+    # at spawn time and passes that env down to Chromium.
+    executable = (
+        ensure_chromium() if os.environ.get("AWS_LAMBDA_FUNCTION_NAME") else None
+    )
     with sync_playwright() as p:
-        if os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-            executable = ensure_chromium()
+        if executable is not None:
             browser = p.chromium.launch(
                 executable_path=str(executable),
                 args=list(_LAMBDA_CHROMIUM_ARGS),
+                env=dict(os.environ),
             )
         else:
             browser = p.chromium.launch()

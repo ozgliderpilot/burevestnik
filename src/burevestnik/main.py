@@ -20,6 +20,10 @@ DEFAULT_URL = (
 )
 DEFAULT_TZ_NAME = "Australia/Melbourne"
 OUTLOOK_WEEKDAYS = (0, 3)  # Monday, Thursday (datetime.weekday(): Mon=0 … Sun=6)
+DEFAULT_SSM_TOKEN_PARAM = "/burevestnik/prd/telegram-bot-token"
+DEFAULT_SSM_CHAT_ID_PARAM = "/burevestnik/prd/telegram-chat-id"
+
+_SECRET_CACHE: tuple[str, str] | None = None
 
 
 def should_post_outlook(now: datetime) -> bool:
@@ -62,6 +66,44 @@ def _require_env(name: str) -> str:
     return value
 
 
+def _fetch_ssm_parameters(names: list[str]) -> dict[str, str]:
+    """Fetch decrypted SSM parameters by name. Imports boto3 lazily."""
+    import boto3
+
+    resp = boto3.client("ssm").get_parameters(Names=names, WithDecryption=True)
+    return {p["Name"]: p["Value"] for p in resp.get("Parameters", [])}
+
+
+def _load_secrets() -> tuple[str, str]:
+    """Load Telegram credentials from SSM Parameter Store with warm-start caching."""
+    global _SECRET_CACHE
+    if _SECRET_CACHE is not None:
+        return _SECRET_CACHE
+
+    token_param = (
+        os.environ.get("SSM_TELEGRAM_BOT_TOKEN_PARAM") or DEFAULT_SSM_TOKEN_PARAM
+    )
+    chat_id_param = (
+        os.environ.get("SSM_TELEGRAM_CHAT_ID_PARAM") or DEFAULT_SSM_CHAT_ID_PARAM
+    )
+    params = _fetch_ssm_parameters([token_param, chat_id_param])
+
+    token = params.get(token_param, "")
+    chat_id = params.get(chat_id_param, "")
+    missing = [
+        name
+        for name, val in ((token_param, token), (chat_id_param, chat_id))
+        if not val
+    ]
+    if missing:
+        raise RuntimeError(
+            f"missing or empty SSM parameter(s): {', '.join(missing)}"
+        )
+
+    _SECRET_CACHE = (token, chat_id)
+    return _SECRET_CACHE
+
+
 def _post_outlook(token: str, chat_id: str, source_url: str, now: datetime) -> None:
     """Post the 5-day outlook photo (cropped meteogram + per-day caption)."""
     html, jpeg = scrape.fetch_meteogram(source_url)
@@ -71,7 +113,7 @@ def _post_outlook(token: str, chat_id: str, source_url: str, now: datetime) -> N
     telegram.send_photo(token, chat_id, jpeg, text)
 
 
-def main() -> int:
+def _run(token: str, chat_id: str) -> int:
     print("boot")
 
     tz = ZoneInfo(os.environ.get("FORECAST_TZ") or DEFAULT_TZ_NAME)
@@ -79,9 +121,7 @@ def main() -> int:
     day = forecast_day(now)
     print(f"forecast day: {day.kind.value} {day.date.isoformat()}")
 
-    token = _require_env("TELEGRAM_BOT_TOKEN")
-    chat_id = _require_env("TELEGRAM_CHAT_ID")
-    url = os.environ.get("METEOBLUE_URL", DEFAULT_URL)
+    url = os.environ.get("METEOBLUE_URL") or DEFAULT_URL
 
     # Mon/Thu mornings: post the 5-day outlook first. Best-effort — a failure
     # here (e.g. the meteogram not rendering) must never block the daily post.
@@ -112,6 +152,19 @@ def main() -> int:
 
     print("done")
     return 0
+
+
+def handler(event: dict | None, context: object | None) -> dict[str, object]:
+    """AWS Lambda entrypoint."""
+    token, chat_id = _load_secrets()
+    _run(token, chat_id)
+    return {"statusCode": 200, "body": "ok"}
+
+
+def main() -> int:
+    token = _require_env("TELEGRAM_BOT_TOKEN")
+    chat_id = _require_env("TELEGRAM_CHAT_ID")
+    return _run(token, chat_id)
 
 
 if __name__ == "__main__":

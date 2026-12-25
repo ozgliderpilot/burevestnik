@@ -107,3 +107,185 @@ def test_main_continues_to_daily_when_outlook_fails(monkeypatch):
     # The outlook send never happened (it raised); only the daily post did.
     assert len(sent) == 1
     assert sent[0][2] == b"daily-jpeg"  # image arg of the daily send_photo
+
+
+def test_handler_posts_daily_forecast(monkeypatch):
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.delenv("SSM_TELEGRAM_BOT_TOKEN_PARAM", raising=False)
+    monkeypatch.delenv("SSM_TELEGRAM_CHAT_ID_PARAM", raising=False)
+
+    requested_params = []
+
+    def fake_fetch_ssm(names):
+        requested_params.append(names)
+        return {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        }
+
+    monkeypatch.setattr(main, "_fetch_ssm_parameters", fake_fetch_ssm)
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    resp = main.handler({}, None)
+
+    assert resp == {"statusCode": 200, "body": "ok"}
+    assert requested_params == [
+        [main.DEFAULT_SSM_TOKEN_PARAM, main.DEFAULT_SSM_CHAT_ID_PARAM]
+    ]
+    assert len(sent) == 1
+    assert sent[0][:3] == ("ssm-tok", "@ssm-chan", b"daily-jpeg")
+
+
+def test_handler_posts_outlook_before_daily_forecast(monkeypatch):
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setattr(
+        main,
+        "_fetch_ssm_parameters",
+        lambda names: {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        },
+    )
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: True)
+    monkeypatch.setattr(
+        scrape, "fetch_meteogram", lambda url: (_FIXTURE, b"outlook-jpeg")
+    )
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    resp = main.handler({}, None)
+
+    assert resp == {"statusCode": 200, "body": "ok"}
+    assert len(sent) == 2
+    assert sent[0][:3] == ("ssm-tok", "@ssm-chan", b"outlook-jpeg")
+    assert sent[1][:3] == ("ssm-tok", "@ssm-chan", b"daily-jpeg")
+
+
+def test_handler_continues_to_daily_when_outlook_fails(monkeypatch):
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setattr(
+        main,
+        "_fetch_ssm_parameters",
+        lambda names: {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        },
+    )
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: True)
+
+    def boom(url):
+        raise RuntimeError("meteogram boom")
+
+    monkeypatch.setattr(scrape, "fetch_meteogram", boom)
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    resp = main.handler({}, None)
+
+    assert resp == {"statusCode": 200, "body": "ok"}
+    assert len(sent) == 1
+    assert sent[0][:3] == ("ssm-tok", "@ssm-chan", b"daily-jpeg")
+
+
+def test_handler_caches_secrets_across_warm_invocations(monkeypatch):
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+
+    ssm_calls = 0
+
+    def fake_fetch_ssm(names):
+        nonlocal ssm_calls
+        ssm_calls += 1
+        return {
+            main.DEFAULT_SSM_TOKEN_PARAM: "cached-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@cached-chan",
+        }
+
+    monkeypatch.setattr(main, "_fetch_ssm_parameters", fake_fetch_ssm)
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    assert main.handler({}, None) == {"statusCode": 200, "body": "ok"}
+    assert main.handler({}, None) == {"statusCode": 200, "body": "ok"}
+
+    assert ssm_calls == 1
+    assert len(sent) == 2
+    assert sent[0][:2] == ("cached-tok", "@cached-chan")
+    assert sent[1][:2] == ("cached-tok", "@cached-chan")
+
+
+def test_handler_uses_custom_ssm_param_env_vars(monkeypatch):
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setenv("SSM_TELEGRAM_BOT_TOKEN_PARAM", "/custom/token")
+    monkeypatch.setenv("SSM_TELEGRAM_CHAT_ID_PARAM", "/custom/chat-id")
+
+    seen = []
+
+    def fake_fetch_ssm(names):
+        seen.append(names)
+        return {"/custom/token": "custom-tok", "/custom/chat-id": "@custom-chan"}
+
+    monkeypatch.setattr(main, "_fetch_ssm_parameters", fake_fetch_ssm)
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    assert main.handler({}, None) == {"statusCode": 200, "body": "ok"}
+    assert seen == [["/custom/token", "/custom/chat-id"]]
+    assert sent[0][:2] == ("custom-tok", "@custom-chan")
+
+
+def test_handler_raises_when_ssm_param_missing_or_empty(monkeypatch):
+    import pytest
+    from burevestnik import main
+
+    cases = [
+        ({main.DEFAULT_SSM_TOKEN_PARAM: "tok"}, main.DEFAULT_SSM_CHAT_ID_PARAM),
+        ({main.DEFAULT_SSM_CHAT_ID_PARAM: "@chan"}, main.DEFAULT_SSM_TOKEN_PARAM),
+        (
+            {
+                main.DEFAULT_SSM_TOKEN_PARAM: "",
+                main.DEFAULT_SSM_CHAT_ID_PARAM: "@chan",
+            },
+            main.DEFAULT_SSM_TOKEN_PARAM,
+        ),
+        (
+            {
+                main.DEFAULT_SSM_TOKEN_PARAM: "tok",
+                main.DEFAULT_SSM_CHAT_ID_PARAM: "",
+            },
+            main.DEFAULT_SSM_CHAT_ID_PARAM,
+        ),
+    ]
+
+    for returned_params, expected_missing in cases:
+        monkeypatch.setattr(main, "_SECRET_CACHE", None)
+        monkeypatch.setattr(
+            main, "_fetch_ssm_parameters", lambda names, p=returned_params: p
+        )
+        with pytest.raises(RuntimeError, match=expected_missing):
+            main.handler({}, None)
+        assert main._SECRET_CACHE is None
+

@@ -1,0 +1,37 @@
+name: Terraform validate
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive infra
+
+      - name: Validate Terraform configurations
+        shell: bash
+        run: |
+          set -euo pipefail
+          dirs=$(find infra -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u)
+          if [ -z "$dirs" ]; then
+            echo "No Terraform directories found under infra/"
+            exit 1
+          fi
+          for dir in $dirs; do
+            echo "==> Validating $dir"
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+          done

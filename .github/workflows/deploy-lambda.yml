@@ -1,0 +1,154 @@
+name: Deploy Lambda
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-lambda-prd
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --extra dev --frozen
+
+      - name: Run tests
+        run: uv run pytest
+
+  deploy:
+    needs: [test]
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: ap-southeast-2
+      FUNCTION_NAME: burevestnik-prd
+      CHROMIUM_VERSION: v147.0.2
+      CHROMIUM_LAYER_NAME: burevestnik-prd-chromium
+      DEPS_LAYER_NAME: burevestnik-prd-deps
+      BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Ensure Chromium arm64 layer
+        id: chromium_layer
+        shell: bash
+        run: |
+          set -euo pipefail
+          DESC="sparticuz-chromium-${CHROMIUM_VERSION}-arm64"
+          LAYER_ARN=$(aws lambda list-layer-versions \
+            --layer-name "$CHROMIUM_LAYER_NAME" \
+            --compatible-architecture arm64 \
+            --query "LayerVersions[?Description=='${DESC}'].LayerVersionArn | [0]" \
+            --output text)
+
+          if [ -z "$LAYER_ARN" ] || [ "$LAYER_ARN" = "None" ]; then
+            S3_KEY="artifacts/layers/chromium-${CHROMIUM_VERSION}-arm64.zip"
+            if ! aws s3api head-object --bucket "$BUCKET" --key "$S3_KEY" >/dev/null 2>&1; then
+              curl -fsSL \
+                "https://github.com/Sparticuz/chromium/releases/download/${CHROMIUM_VERSION}/chromium-${CHROMIUM_VERSION}-layer.arm64.zip" \
+                -o chromium-layer.zip
+              aws s3 cp chromium-layer.zip "s3://${BUCKET}/${S3_KEY}"
+            fi
+
+            LAYER_ARN=$(aws lambda publish-layer-version \
+              --layer-name "$CHROMIUM_LAYER_NAME" \
+              --description "$DESC" \
+              --content "S3Bucket=${BUCKET},S3Key=${S3_KEY}" \
+              --compatible-runtimes python3.12 \
+              --compatible-architectures arm64 \
+              --query LayerVersionArn \
+              --output text)
+          fi
+
+          echo "arn=${LAYER_ARN}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure Python deps arm64 layer
+        id: deps_layer
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCK_HASH=$(sha256sum uv.lock | cut -c1-12)
+          DESC="deps-${LOCK_HASH}-arm64"
+          LAYER_ARN=$(aws lambda list-layer-versions \
+            --layer-name "$DEPS_LAYER_NAME" \
+            --compatible-architecture arm64 \
+            --query "LayerVersions[?Description=='${DESC}'].LayerVersionArn | [0]" \
+            --output text)
+
+          if [ -z "$LAYER_ARN" ] || [ "$LAYER_ARN" = "None" ]; then
+            S3_KEY="artifacts/layers/deps-${LOCK_HASH}-arm64.zip"
+            rm -rf build deps.zip requirements.txt
+            uv export --frozen --no-dev --no-emit-project --no-hashes -o requirements.txt
+            uv pip install \
+              --target build/python \
+              --python-platform aarch64-unknown-linux-gnu \
+              --python-version 3.12 \
+              --only-binary=:all: \
+              -r requirements.txt
+            find build/python -type d -name '__pycache__' -prune -exec rm -rf {} +
+            find build/python -type f -name '*.pyc' -delete
+            (cd build && zip -qr ../deps.zip python)
+
+            aws s3 cp deps.zip "s3://${BUCKET}/${S3_KEY}"
+
+            LAYER_ARN=$(aws lambda publish-layer-version \
+              --layer-name "$DEPS_LAYER_NAME" \
+              --description "$DESC" \
+              --content "S3Bucket=${BUCKET},S3Key=${S3_KEY}" \
+              --compatible-runtimes python3.12 \
+              --compatible-architectures arm64 \
+              --query LayerVersionArn \
+              --output text)
+          fi
+
+          echo "arn=${LAYER_ARN}" >> "$GITHUB_OUTPUT"
+
+      - name: Package and deploy Lambda code and layers
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd src && zip -qr ../code.zip burevestnik -x '*/__pycache__/*' '*.pyc')
+          aws s3 cp code.zip "s3://${BUCKET}/artifacts/code/${GITHUB_SHA}.zip"
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --s3-bucket "$BUCKET" \
+            --s3-key "artifacts/code/${GITHUB_SHA}.zip"
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+          aws lambda update-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --layers "${{ steps.chromium_layer.outputs.arn }}" "${{ steps.deps_layer.outputs.arn }}"
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME"

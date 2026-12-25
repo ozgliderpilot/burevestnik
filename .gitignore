@@ -35,3 +35,11 @@ meteoblue_table.jpeg
 meteoblue_table_1h.jpeg
 # Manual smoke test output (Task 9, regenerated on demand)
 smoke.jpeg
+
+# Terraform
+**/.terraform/
+infra/bootstrap/terraform.tfstate
+infra/bootstrap/terraform.tfstate.*
+infra/terraform.tfvars
+*.tfplan
+crash.log

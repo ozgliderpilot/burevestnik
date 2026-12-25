@@ -1,0 +1,7 @@
+# Copy this file to infra/terraform.tfvars (gitignored) before running terraform plan/apply.
+
+# Email address to receive SNS alerts when the Lambda function errors.
+alert_email = "you@example.com"
+
+# Keep false until Lambda code, layers, and SSM secrets are deployed and verified.
+schedule_enabled = false

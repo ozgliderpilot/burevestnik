@@ -4,8 +4,43 @@ This module is the only one with browser side effects. parse.py / caption.py
 work entirely on its outputs.
 """
 from contextlib import contextmanager
+import io
+import os
+from pathlib import Path
+import re
+import tarfile
+import tempfile
 
+import brotli
 from playwright.sync_api import sync_playwright
+
+_DEFAULT_CHROMIUM_LAYER_DIR = Path(
+    "/opt/nodejs/node_modules/@sparticuz/chromium/bin"
+)
+_DEFAULT_CHROMIUM_EXTRACT_DIR = Path("/tmp")
+_REQUIRED_CHROMIUM_ASSETS = (
+    "chromium.br",
+    "al2023.tar.br",
+    "swiftshader.tar.br",
+    "fonts.tar.br",
+)
+
+_LAMBDA_CHROMIUM_ARGS = (
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--no-zygote",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-features=AudioServiceOutOfProcess",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--use-gl=angle",
+    "--use-angle=swiftshader-webgl",
+    "--enable-unsafe-swiftshader",
+    "--window-size=1280,900",
+)
 
 # meteoblue stores each unit preference in its own cookie (keyed by the
 # `data-type` attribute on the unit anchors in the settings menu). Pre-seeding
@@ -49,6 +84,79 @@ _HIDE_CONSENT_SCRIPT = """
 """
 
 
+def _configure_chromium_env(target_dir: Path) -> None:
+    """Configure LD_LIBRARY_PATH, FONTCONFIG_PATH, and HOME for extracted Chromium."""
+    al2023_lib = str(target_dir / "al2023" / "lib")
+    target = str(target_dir)
+    existing_raw = os.environ.get("LD_LIBRARY_PATH", "")
+    if os.name == "nt":
+        existing = re.findall(r"[A-Za-z]:[\\/][^:]*|[^:]+", existing_raw)
+    else:
+        existing = [p for p in existing_raw.split(":") if p]
+
+    ordered: list[str] = []
+    for entry in (al2023_lib, target, *existing):
+        if entry not in ordered:
+            ordered.append(entry)
+    os.environ["LD_LIBRARY_PATH"] = ":".join(ordered)
+    os.environ["FONTCONFIG_PATH"] = str(target_dir / "fonts")
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = target
+
+
+def _extract_tar_br(archive_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_tar = brotli.decompress(archive_path.read_bytes())
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as tf:
+        # Use filter="tar" rather than "data" so valid relative .so symlinks in
+        # al2023.tar.br (e.g. libnss3.so -> libnss3.so.X) are preserved.
+        tf.extractall(dest_dir, filter="tar")
+
+
+def ensure_chromium(
+    source_dir: Path = _DEFAULT_CHROMIUM_LAYER_DIR,
+    target_dir: Path = _DEFAULT_CHROMIUM_EXTRACT_DIR,
+) -> Path:
+    """Decompress @sparticuz/chromium assets into target_dir and configure env vars.
+
+    Matches the upstream @sparticuz/chromium layout:
+      - chromium.br -> <target_dir>/chromium (0o755)
+      - al2023.tar.br -> <target_dir>/al2023
+      - swiftshader.tar.br -> <target_dir>
+      - fonts.tar.br -> <target_dir>/fonts
+
+    Warm-start idempotent: if <target_dir>/chromium already exists, skips
+    extraction and still ensures environment variables are configured.
+    """
+    executable = target_dir / "chromium"
+    if not executable.exists():
+        for name in _REQUIRED_CHROMIUM_ASSETS:
+            asset = source_dir / name
+            if not asset.is_file():
+                raise FileNotFoundError(
+                    f"missing required Chromium layer asset {name!r} in {source_dir}"
+                )
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _extract_tar_br(source_dir / "al2023.tar.br", target_dir / "al2023")
+        _extract_tar_br(source_dir / "swiftshader.tar.br", target_dir)
+        _extract_tar_br(source_dir / "fonts.tar.br", target_dir / "fonts")
+
+        fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=".chromium.")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(brotli.decompress((source_dir / "chromium.br").read_bytes()))
+            os.chmod(tmp_name, 0o755)
+            os.replace(tmp_name, executable)
+        except BaseException:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    _configure_chromium_env(target_dir)
+    return executable
+
+
 @contextmanager
 def _browser_page():
     """Yield a Playwright page with metric-unit cookies + consent killer set.
@@ -57,7 +165,14 @@ def _browser_page():
     consent-overlay MutationObserver init script live in one place.
     """
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        if os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+            executable = ensure_chromium()
+            browser = p.chromium.launch(
+                executable_path=str(executable),
+                args=list(_LAMBDA_CHROMIUM_ARGS),
+            )
+        else:
+            browser = p.chromium.launch()
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         try:
             context.add_cookies(

@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Telegram bot posting meteoblue Melbourne CBD forecast"
 requires-python = ">=3.12"
 dependencies = [
+    "brotli>=1.1",
     "playwright>=1.40",
     "httpx>=0.25",
     "selectolax>=0.3.20",

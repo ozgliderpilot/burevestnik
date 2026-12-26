@@ -289,3 +289,75 @@ def test_handler_raises_when_ssm_param_missing_or_empty(monkeypatch):
             main.handler({}, None)
         assert main._SECRET_CACHE is None
 
+
+def test_handler_force_outlook_dry_run_skips_telegram_and_returns_artifacts(
+    monkeypatch,
+):
+    import base64
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setattr(
+        main,
+        "_fetch_ssm_parameters",
+        lambda names: {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        },
+    )
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+    monkeypatch.setattr(
+        scrape, "fetch_meteogram", lambda url: (_FIXTURE, b"outlook-jpeg")
+    )
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+
+    def should_not_send(*args, **kwargs):
+        raise AssertionError("telegram.send_photo must not run in dry_run")
+
+    monkeypatch.setattr(telegram, "send_photo", should_not_send)
+
+    resp = main.handler({"force_outlook": True, "dry_run": True}, None)
+
+    assert resp["statusCode"] == 200
+    assert resp["body"] == "dry-run"
+    assert base64.b64decode(resp["outlook_jpeg_b64"]) == b"outlook-jpeg"
+    assert base64.b64decode(resp["forecast_jpeg_b64"]) == b"daily-jpeg"
+    assert "Tue 15°/12°" in resp["outlook_caption"]
+    assert "Updated" in resp["forecast_caption"]
+    assert "outlook_error" not in resp
+
+
+def test_handler_dry_run_records_outlook_error_while_continuing_to_daily(monkeypatch):
+    import base64
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setattr(
+        main,
+        "_fetch_ssm_parameters",
+        lambda names: {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        },
+    )
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+
+    def boom(url):
+        raise RuntimeError("highcharts failed")
+
+    monkeypatch.setattr(scrape, "fetch_meteogram", boom)
+    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
+    monkeypatch.setattr(
+        telegram,
+        "send_photo",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no send in dry_run")),
+    )
+
+    resp = main.handler({"force_outlook": True, "dry_run": True}, None)
+
+    assert resp["statusCode"] == 200
+    assert resp["body"] == "dry-run"
+    assert "highcharts failed" in resp["outlook_error"]
+    assert base64.b64decode(resp["forecast_jpeg_b64"]) == b"daily-jpeg"
+
+

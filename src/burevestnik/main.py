@@ -7,6 +7,7 @@ Env overrides:
   FORECAST_TZ    — IANA timezone name (default: Australia/Melbourne) controlling
                    the Forecast-day cutoff and the "Updated HH:MM TZ" caption line
 """
+import base64
 import os
 import sys
 from datetime import datetime
@@ -104,16 +105,31 @@ def _load_secrets() -> tuple[str, str]:
     return _SECRET_CACHE
 
 
-def _post_outlook(token: str, chat_id: str, source_url: str, now: datetime) -> None:
+def _post_outlook(
+    token: str,
+    chat_id: str,
+    source_url: str,
+    now: datetime,
+    *,
+    dry_run: bool = False,
+) -> tuple[bytes, str]:
     """Post the 5-day outlook photo (cropped meteogram + per-day caption)."""
     html, jpeg = scrape.fetch_meteogram(source_url)
     days = parse.parse_days(html, 5)
     text = caption.render_outlook(days, now, source_url)
     print(f"outlook: {len(days)} days, {len(text)} caption chars")
-    telegram.send_photo(token, chat_id, jpeg, text)
+    if not dry_run:
+        telegram.send_photo(token, chat_id, jpeg, text)
+    return jpeg, text
 
 
-def _run(token: str, chat_id: str) -> int:
+def _run(
+    token: str,
+    chat_id: str,
+    *,
+    force_outlook: bool = False,
+    dry_run: bool = False,
+) -> dict[str, object]:
     print("boot")
 
     tz = ZoneInfo(os.environ.get("FORECAST_TZ") or DEFAULT_TZ_NAME)
@@ -122,16 +138,28 @@ def _run(token: str, chat_id: str) -> int:
     print(f"forecast day: {day.kind.value} {day.date.isoformat()}")
 
     url = os.environ.get("METEOBLUE_URL") or DEFAULT_URL
+    summary: dict[str, object] = {}
 
     # Mon/Thu mornings: post the 5-day outlook first. Best-effort — a failure
     # here (e.g. the meteogram not rendering) must never block the daily post.
-    if should_post_outlook(now):
+    if force_outlook or should_post_outlook(now):
         print("outlook: posting 5-day overview")
         try:
-            _post_outlook(token, chat_id, url, now)
-            print("outlook: 200 OK")
+            outlook_jpeg, outlook_text = _post_outlook(
+                token, chat_id, url, now, dry_run=dry_run
+            )
+            if dry_run:
+                print("outlook: dry-run skipped")
+                summary["outlook_caption"] = outlook_text
+                summary["outlook_jpeg_b64"] = base64.b64encode(outlook_jpeg).decode(
+                    "ascii"
+                )
+            else:
+                print("outlook: 200 OK")
         except Exception as exc:  # noqa: BLE001 — deliberately broad; daily post must proceed
             print(f"WARNING: outlook post failed, continuing to daily: {exc!r}")
+            if dry_run:
+                summary["outlook_error"] = repr(exc)
 
     # The unmodified `url` is what we link to in the caption; scrape.fetch
     # opens the Forecast-day URL (Today: unchanged; Tomorrow: ?day=2).
@@ -147,24 +175,36 @@ def _run(token: str, chat_id: str) -> int:
     text = caption.render(forecast, now, url)
     print(f"caption: {len(text)} chars")
 
-    telegram.send_photo(token, chat_id, jpeg, text)
-    print("telegram: 200 OK")
+    if dry_run:
+        print("telegram: dry-run skipped")
+        summary["forecast_caption"] = text
+        summary["forecast_jpeg_b64"] = base64.b64encode(jpeg).decode("ascii")
+    else:
+        telegram.send_photo(token, chat_id, jpeg, text)
+        print("telegram: 200 OK")
 
     print("done")
-    return 0
+    return summary
 
 
 def handler(event: dict | None, context: object | None) -> dict[str, object]:
     """AWS Lambda entrypoint."""
+    payload = event if isinstance(event, dict) else {}
+    force_outlook = bool(payload.get("force_outlook", False))
+    dry_run = bool(payload.get("dry_run", False))
+
     token, chat_id = _load_secrets()
-    _run(token, chat_id)
+    summary = _run(token, chat_id, force_outlook=force_outlook, dry_run=dry_run)
+    if dry_run:
+        return {"statusCode": 200, "body": "dry-run", **summary}
     return {"statusCode": 200, "body": "ok"}
 
 
 def main() -> int:
     token = _require_env("TELEGRAM_BOT_TOKEN")
     chat_id = _require_env("TELEGRAM_CHAT_ID")
-    return _run(token, chat_id)
+    _run(token, chat_id)
+    return 0
 
 
 if __name__ == "__main__":

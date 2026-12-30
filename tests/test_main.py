@@ -83,32 +83,6 @@ def test_post_outlook_parses_renders_and_sends(monkeypatch):
     assert '<a href="https://example.com/week">meteoblue</a>' in captured["caption"]
 
 
-def test_main_continues_to_daily_when_outlook_fails(monkeypatch):
-    # The outlook branch is best-effort: if _post_outlook raises, main() must
-    # swallow it and still post the daily forecast (the core product).
-    from burevestnik import main, scrape, telegram
-
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "@chan")
-    monkeypatch.setattr(main, "should_post_outlook", lambda now: True)
-
-    def boom(*args, **kwargs):
-        raise RuntimeError("meteogram boom")
-
-    monkeypatch.setattr(main, "_post_outlook", boom)
-
-    sent = []
-    monkeypatch.setattr(scrape, "fetch", lambda url: (_FIXTURE, b"daily-jpeg"))
-    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
-
-    rc = main.main()
-
-    assert rc == 0
-    # The outlook send never happened (it raised); only the daily post did.
-    assert len(sent) == 1
-    assert sent[0][2] == b"daily-jpeg"  # image arg of the daily send_photo
-
-
 def test_handler_posts_daily_forecast(monkeypatch):
     from burevestnik import main, scrape, telegram
 

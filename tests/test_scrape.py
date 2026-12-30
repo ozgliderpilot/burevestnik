@@ -177,7 +177,7 @@ def test_ensure_chromium_raises_when_required_asset_missing(
     assert not (target_dir / "chromium").exists()
 
 
-def test_browser_page_launches_lambda_chromium_when_lambda_env_set(monkeypatch):
+def test_browser_page_unpacks_chromium_before_spawning_playwright(monkeypatch):
     launch_calls = []
 
     class FakeContext:
@@ -220,7 +220,6 @@ def test_browser_page_launches_lambda_chromium_when_lambda_env_set(monkeypatch):
         monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/al2023/lib:/tmp")
         return Path("/tmp/chromium")
 
-    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "burevestnik-prd")
     monkeypatch.setattr(scrape, "sync_playwright", fake_sync_playwright)
     monkeypatch.setattr(scrape, "ensure_chromium", fake_ensure_chromium)
 
@@ -233,52 +232,3 @@ def test_browser_page_launches_lambda_chromium_when_lambda_env_set(monkeypatch):
     assert launch_calls[0]["executable_path"] == str(Path("/tmp/chromium"))
     assert launch_calls[0]["args"] == list(scrape._LAMBDA_CHROMIUM_ARGS)
     assert launch_calls[0]["env"]["LD_LIBRARY_PATH"] == "/tmp/al2023/lib:/tmp"
-
-
-def test_browser_page_launches_default_chromium_outside_lambda(monkeypatch):
-    launch_calls = []
-
-    class FakeContext:
-        def add_cookies(self, cookies):
-            pass
-
-        def add_init_script(self, script):
-            pass
-
-        def new_page(self):
-            return "fake-page"
-
-        def close(self):
-            pass
-
-    class FakeBrowser:
-        def new_context(self, **kwargs):
-            return FakeContext()
-
-        def close(self):
-            pass
-
-    class FakeChromium:
-        def launch(self, **kwargs):
-            launch_calls.append(kwargs)
-            return FakeBrowser()
-
-    class FakePlaywright:
-        chromium = FakeChromium()
-
-    @contextmanager
-    def fake_sync_playwright():
-        yield FakePlaywright()
-
-    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
-    monkeypatch.setattr(scrape, "sync_playwright", fake_sync_playwright)
-
-    def should_not_be_called():
-        raise AssertionError("ensure_chromium must not run outside Lambda")
-
-    monkeypatch.setattr(scrape, "ensure_chromium", should_not_be_called)
-
-    with scrape._browser_page() as page:
-        assert page == "fake-page"
-
-    assert launch_calls == [{}]

@@ -1,15 +1,19 @@
-"""Entry point. Reads env, selects Forecast day by local hour, posts to Telegram.
+"""AWS Lambda entrypoint. Reads SSM secrets, selects Forecast day by local hour, posts to Telegram.
 
-Run: uv run python -m burevestnik.main
+Handler: burevestnik.main.handler
+
+Event overrides (optional, for manual smoke tests):
+  force_outlook  — bool; run the 5-day Outlook before Forecast regardless of weekday
+  dry_run        — bool; skip Telegram sends and return captions + base64 JPEGs
 
 Env overrides:
-  METEOBLUE_URL  — page to scrape (default: Melbourne CBD weekly view)
-  FORECAST_TZ    — IANA timezone name (default: Australia/Melbourne) controlling
-                   the Forecast-day cutoff and the "Updated HH:MM TZ" caption line
+  METEOBLUE_URL                 — page to scrape (default: Melbourne CBD weekly view)
+  FORECAST_TZ                   — IANA timezone name (default: Australia/Melbourne)
+  SSM_TELEGRAM_BOT_TOKEN_PARAM  — SSM parameter name for bot token
+  SSM_TELEGRAM_CHAT_ID_PARAM    — SSM parameter name for target chat ID
 """
 import base64
 import os
-import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -49,22 +53,6 @@ def forecast_page_url(source_url: str, day: ForecastDay) -> str:
         return source_url
     sep = "&" if "?" in source_url else "?"
     return f"{source_url}{sep}day={day.page_index}"
-
-
-def _require_env(name: str) -> str:
-    """Read `name` from env; fail loudly if unset OR empty.
-
-    GitHub Actions substitutes a missing repo secret with an empty string
-    (not a missing key), so a bare `os.environ[name]` would silently return
-    "" and produce a confusing 404 from Telegram. Treat empty as missing.
-    """
-    value = os.environ.get(name, "")
-    if not value:
-        raise RuntimeError(
-            f"required environment variable {name!r} is unset or empty. "
-            f"In GitHub Actions, add it under Settings → Secrets and variables → Actions."
-        )
-    return value
 
 
 def _fetch_ssm_parameters(names: list[str]) -> dict[str, str]:
@@ -198,14 +186,3 @@ def handler(event: dict | None, context: object | None) -> dict[str, object]:
     if dry_run:
         return {"statusCode": 200, "body": "dry-run", **summary}
     return {"statusCode": 200, "body": "ok"}
-
-
-def main() -> int:
-    token = _require_env("TELEGRAM_BOT_TOKEN")
-    chat_id = _require_env("TELEGRAM_CHAT_ID")
-    _run(token, chat_id)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

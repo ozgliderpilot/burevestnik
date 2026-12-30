@@ -167,18 +167,13 @@ def _browser_page():
     # Must unpack and set LD_LIBRARY_PATH / FONTCONFIG_PATH *before* starting
     # sync_playwright(), because the Playwright Node driver inherits os.environ
     # at spawn time and passes that env down to Chromium.
-    executable = (
-        ensure_chromium() if os.environ.get("AWS_LAMBDA_FUNCTION_NAME") else None
-    )
+    executable = ensure_chromium()
     with sync_playwright() as p:
-        if executable is not None:
-            browser = p.chromium.launch(
-                executable_path=str(executable),
-                args=list(_LAMBDA_CHROMIUM_ARGS),
-                env=dict(os.environ),
-            )
-        else:
-            browser = p.chromium.launch()
+        browser = p.chromium.launch(
+            executable_path=str(executable),
+            args=list(_LAMBDA_CHROMIUM_ARGS),
+            env=dict(os.environ),
+        )
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         try:
             context.add_cookies(

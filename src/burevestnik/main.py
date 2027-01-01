@@ -151,7 +151,12 @@ def _run(
 
     # The unmodified `url` is what we link to in the caption; scrape.fetch
     # opens the Forecast-day URL (Today: unchanged; Tomorrow: ?day=2).
-    html, jpeg = scrape.fetch(forecast_page_url(url, day))
+    fetch_url = forecast_page_url(url, day)
+    try:
+        html, jpeg = scrape.fetch(fetch_url)
+    except Exception as exc:  # noqa: BLE001 — one retry for transient scrape flakes
+        print(f"WARNING: scrape.fetch failed, retrying once: {exc!r}")
+        html, jpeg = scrape.fetch(fetch_url)
     print(f"scraped: {len(jpeg):,} jpeg bytes")
 
     forecast = parse.extract(html, day=day)

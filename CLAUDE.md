@@ -35,7 +35,7 @@ Runtime credentials (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) are stored out-of
 The pipeline is a strict 4-stage flow with side effects pushed to the edges:
 
 ```
-main.handler → scrape.fetch(url) → parse.extract(html, day=…) → caption.render(forecast, now, url) → telegram.send_photo()
+main.handler → scrape.fetch(url) [one retry on failure] → parse.extract(html, day=…) → caption.render(forecast, now, url) → telegram.send_photo()
                (Playwright I/O,    (pure, HTML→Forecast)         (pure, Forecast→HTML-formatted str)  (httpx POST,
                 returns html+jpeg)                                                                     HTML parse_mode)
 ```
@@ -58,7 +58,7 @@ On Monday and Thursday mornings (gated by the pure `main.should_post_outlook(now
 
 ## Infrastructure & CI
 
-- **Terraform (`infra/bootstrap/` + `infra/`)**: Applied manually from a local workstation (never from CI). `infra/bootstrap/` (local gitignored state) manages the S3 state/artifacts bucket, GitHub OIDC provider, and least-privilege `burevestnik-github-deploy` IAM role. `infra/` (S3 remote state with native lockfile `use_lockfile = true`; gitignored `infra/terraform.tfvars` holds `alert_email` and `schedule_enabled`) manages the Lambda function (with `lifecycle.ignore_changes` on code/layers so local applies never revert CI deploys), SSM read role, 14-day CloudWatch Log Group, two EventBridge Scheduler schedules (`06:06` & `17:05` `Australia/Melbourne`, 1 retry / 15 min max age), and CloudWatch Error Alarm → SNS email.
+- **Terraform (`infra/bootstrap/` + `infra/`)**: Applied manually from a local workstation (never from CI). `infra/bootstrap/` (local gitignored state) manages the S3 state/artifacts bucket, GitHub OIDC provider, and least-privilege `burevestnik-github-deploy` IAM role. `infra/` (S3 remote state with native lockfile `use_lockfile = true`; gitignored `infra/terraform.tfvars` holds `alert_email` and `schedule_enabled`) manages the Lambda function (with `lifecycle.ignore_changes` on code/layers so local applies never revert CI deploys), SSM read role, 14-day CloudWatch Log Group, two EventBridge Scheduler schedules (`06:06` & `17:05` `Australia/Melbourne`, 1 retry / 15 min max age for delivery failures), Lambda async invoke retries (`maximum_retry_attempts = 2` for function errors), and CloudWatch Error Alarm → SNS email.
 - **GitHub Actions**:
   - `.github/workflows/test.yml`: runs `pytest` on pull requests (no AWS credentials).
   - `.github/workflows/terraform-validate.yml`: runs `terraform fmt -check` and backend-free `terraform validate` on pushes and pull requests (no AWS credentials).

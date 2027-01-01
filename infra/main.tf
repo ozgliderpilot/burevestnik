@@ -107,7 +107,7 @@ resource "aws_lambda_function" "burevestnik" {
 
 resource "aws_lambda_function_event_invoke_config" "burevestnik" {
   function_name          = aws_lambda_function.burevestnik.function_name
-  maximum_retry_attempts = 0
+  maximum_retry_attempts = 2
 }
 
 data "aws_iam_policy_document" "scheduler_assume_role" {

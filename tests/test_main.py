@@ -335,3 +335,68 @@ def test_handler_dry_run_records_outlook_error_while_continuing_to_daily(monkeyp
     assert base64.b64decode(resp["forecast_jpeg_b64"]) == b"daily-jpeg"
 
 
+def test_handler_posts_forecast_when_first_scrape_fails_and_retry_succeeds(
+    monkeypatch,
+):
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setattr(
+        main,
+        "_fetch_ssm_parameters",
+        lambda names: {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        },
+    )
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+
+    attempts = {"n": 0}
+
+    def flaky_fetch(url):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("hourly table missing")
+        return _FIXTURE, b"retry-jpeg"
+
+    monkeypatch.setattr(scrape, "fetch", flaky_fetch)
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    resp = main.handler({}, None)
+
+    assert resp == {"statusCode": 200, "body": "ok"}
+    assert len(sent) == 1
+    assert sent[0][:3] == ("ssm-tok", "@ssm-chan", b"retry-jpeg")
+
+
+def test_handler_raises_when_scrape_fetch_fails_twice(monkeypatch):
+    import pytest
+    from burevestnik import main, scrape, telegram
+
+    monkeypatch.setattr(main, "_SECRET_CACHE", None)
+    monkeypatch.setattr(
+        main,
+        "_fetch_ssm_parameters",
+        lambda names: {
+            main.DEFAULT_SSM_TOKEN_PARAM: "ssm-tok",
+            main.DEFAULT_SSM_CHAT_ID_PARAM: "@ssm-chan",
+        },
+    )
+    monkeypatch.setattr(main, "should_post_outlook", lambda now: False)
+
+    def always_fail(url):
+        raise TimeoutError("hourly table missing")
+
+    monkeypatch.setattr(scrape, "fetch", always_fail)
+
+    sent = []
+    monkeypatch.setattr(telegram, "send_photo", lambda *a, **k: sent.append(a))
+
+    with pytest.raises(TimeoutError, match="hourly table missing"):
+        main.handler({}, None)
+
+    assert sent == []
+
+
